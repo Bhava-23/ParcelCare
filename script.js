@@ -3401,3 +3401,560 @@ function init() {
 }
 
 init();
+
+/* =========================================================
+   CONNECTED TO SPRING BOOT
+   These versions replace the older localStorage ones above.
+   ========================================================= */
+
+function readSession() {
+    try {
+        const raw = sessionStorage.getItem(KEYS.session);
+        const v = raw ? JSON.parse(raw) : null;
+        if (v && typeof v.username === "string" && isPlainObject(v.user)) {
+            db.users[v.username] = v.user;
+            return v;
+        }
+        return null;
+    } catch (e) {
+        return null;
+    }
+}
+
+function writeSession(username) {
+    try {
+        sessionStorage.setItem(KEYS.session,
+            JSON.stringify({ username: username, user: db.users[username], at: Date.now() }));
+    } catch (e) { /* ignore */ }
+}
+
+// sends data to Spring Boot and returns the answer
+async function callServer(path, body) {
+
+    const response = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+    });
+
+    let data = {};
+
+    try {
+        data = await response.json();
+    } catch (e) { /* no JSON in the answer */ }
+
+    if (!response.ok) {
+        throw new Error(data.message || "Something went wrong. Please try again.");
+    }
+
+    return data;
+}
+
+function serverError(e) {
+    return e.message === "Failed to fetch"
+        ? "Cannot reach the server. Is the Spring Boot app running?"
+        : e.message;
+}
+
+async function handleRegister(event) {
+
+    event.preventDefault();
+
+    const values = {
+        name: $("regName").value.trim(),
+        username: $("regUsername").value.trim().toLowerCase(),
+        email: $("regEmail").value.trim().toLowerCase(),
+        password: $("regPassword").value,
+        confirm: $("regConfirm").value,
+        role: authRole
+    };
+
+    const errors = validateRegistration(values);
+    showErrors($("registerError"), errors);
+
+    if (errors.length) return;
+
+    const button = $("registerSubmit");
+    setBusy(button, true);
+
+    try {
+
+        const user = await callServer("/api/auth/register", {
+            name: values.name, username: values.username, email: values.email,
+            password: values.password, role: values.role
+        });
+
+        db.users[user.username] = user;
+        $("registerForm").reset();
+        startSession(user.username);
+        notify("Account created", "Welcome to ParcelCare, " + user.name + "!", "success");
+
+    } catch (e) {
+        showErrors($("registerError"), [serverError(e)]);
+    } finally {
+        setBusy(button, false);
+    }
+}
+
+async function handleLogin(event) {
+
+    event.preventDefault();
+
+    const id = $("loginId").value.trim();
+    const password = $("loginPassword").value;
+    const errorBox = $("loginError");
+
+    if (id === "" || password === "") {
+        showErrors(errorBox, ["Enter your username (or email) and your password."]);
+        return;
+    }
+
+    const button = $("loginSubmit");
+    setBusy(button, true);
+
+    try {
+
+        const user = await callServer("/api/auth/login", { id: id, password: password, role: authRole });
+
+        showErrors(errorBox, []);
+        db.users[user.username] = user;
+        $("loginForm").reset();
+        startSession(user.username);
+        notify("Logged in", "Welcome back, " + user.name + "!", "success");
+
+    } catch (e) {
+        showErrors(errorBox, [serverError(e)]);
+    } finally {
+        setBusy(button, false);
+    }
+}
+
+/* =========================================================
+   BOOKINGS CONNECTED TO SPRING BOOT (company side)
+   ========================================================= */
+
+async function getFromServer(path) {
+
+    const response = await fetch(path);
+    let data = [];
+
+    try {
+        data = await response.json();
+    } catch (e) { /* no JSON in the answer */ }
+
+    if (!response.ok) {
+        throw new Error((data && data.message) || "Something went wrong. Please try again.");
+    }
+
+    return data;
+}
+
+// turns the server's booking into the shape the website uses
+function fromServer(s) {
+
+    let extra = {};
+
+    try {
+        extra = s.extraJson ? JSON.parse(s.extraJson) : {};
+    } catch (e) {
+        extra = {};
+    }
+
+    s.activity = Array.isArray(extra.activity) ? extra.activity : [];
+    s.cases = Array.isArray(extra.cases) ? extra.cases : [];
+
+    return sanitizeParcel(s);
+}
+
+function replaceParcel(rec) {
+
+    const i = db.parcels.findIndex(function(p) { return p.id === rec.id; });
+
+    if (i === -1) {
+        db.parcels.push(rec);
+        return;
+    }
+
+    const old = db.parcels[i];
+
+    if (!rec.cases.length) rec.cases = old.cases;
+    if (!rec.activity.length) rec.activity = old.activity;
+
+    db.parcels[i] = rec;
+}
+
+async function loadParcelsFromServer() {
+
+    if (!currentUser) return;
+
+    try {
+        const list = await getFromServer("/api/bookings?username=" + encodeURIComponent(currentUser.username));
+        db.parcels = list.map(fromServer).filter(Boolean);
+    } catch (e) {
+        notify("Could not load parcels", serverError(e), "error", 6000);
+    }
+}
+
+// after login, load this user's bookings from MySQL before showing the page
+async function startSession(username) {
+
+    writeSession(username);
+    currentUser = db.users[username];
+    currentParcelId = null;
+    authRole = currentUser.role;
+
+    await loadParcelsFromServer();
+    showAppView();
+}
+
+async function handleAddParcel(event) {
+
+    event.preventDefault();
+
+    if (!currentUser || currentUser.role !== "company") return;
+
+    const v = {
+        customer: $("apCustomer").value.trim(),
+        mobile: $("apMobile").value.trim(),
+        id: $("apId").value.trim().toUpperCase(),
+        name: $("apName").value.trim(),
+        courier: $("apCourier").value.trim(),
+        source: $("apSource").value.trim(),
+        destination: $("apDestination").value.trim(),
+        date: $("apDate").value,
+        status: $("apStatus").value,
+        location: $("apLocation").value.trim(),
+        notes: $("apNotes").value.trim(),
+        valueRaw: $("apValue").value.trim(),
+        payment: $("apPayment").value,
+        slot: parseInt($("apSlot").value, 10),
+        distanceRaw: $("apDistance").value.trim(),
+        fragile: $("apFragile").checked,
+        hard: $("apHard").checked
+    };
+
+    const errors = [];
+
+    if (!/^[A-Z0-9]{5,12}$/.test(v.id)) errors.push("Parcel ID must be 5 to 12 letters or numbers.");
+
+    if (!isValidDate(v.date)) {
+        errors.push("Choose a valid expected delivery date.");
+    } else if (v.status !== "Delivered" && v.date < todayISO()) {
+        errors.push("The expected delivery date cannot be in the past unless the parcel is already Delivered.");
+    } else if (v.date > addDays(todayISO(), 180)) {
+        errors.push("The expected delivery date is too far away (180 days at most).");
+    }
+
+    const value = v.valueRaw === "" ? 0 : Number(v.valueRaw);
+    const distance = v.distanceRaw === "" ? 100 : Number(v.distanceRaw);
+
+    if (isNaN(value) || value < 0 || value > 1000000) errors.push("Order value must be between 0 and 10,00,000.");
+    if (isNaN(distance) || distance < 1 || distance > 5000) errors.push("Distance must be between 1 and 5000 km.");
+
+    showErrors($("apErrors"), errors);
+
+    if (errors.length) return;
+
+    setBusy(event.submitter, true);
+
+    try {
+
+        const created = await callServer("/api/bookings", {
+            username: currentUser.username, parcelCode: v.id,
+            customerName: v.customer, customerMobile: v.mobile,
+            name: v.name, courier: v.courier, source: v.source, destination: v.destination,
+            expectedDate: v.date, slotHour: v.slot, slotLabel: SLOT_LABELS[v.slot], notes: v.notes,
+            orderValue: Math.round(value), payment: v.payment,
+            fragile: v.fragile, hardAddress: v.hard, distanceKm: Math.round(distance),
+            status: v.status, location: v.location
+        });
+
+        const rec = fromServer(created);
+        replaceParcel(rec);
+
+        closeAddParcel();
+        notify("Booking created",
+            "Tell the customer: Parcel ID " + rec.id + " and the last 4 digits " + rec.customerMobile.slice(-4) + ".",
+            "success", 9000);
+        openParcel(rec.id, { scroll: true });
+
+    } catch (e) {
+        showErrors($("apErrors"), [serverError(e)]);
+    } finally {
+        setBusy(event.submitter, false);
+    }
+}
+
+async function handleCheckpoint(event) {
+
+    event.preventDefault();
+
+    if (!currentUser || currentUser.role !== "company") return;
+
+    const rec = getParcel(currentParcelId);
+
+    if (!rec) return;
+
+    const status = $("cpStatus").value;
+    const location = $("cpLocation").value.trim();
+    const note = $("cpNote").value.trim();
+    const errors = [];
+
+    if (allowedStatuses(rec).indexOf(status) === -1) errors.push("That status cannot be added right now.");
+    if (location.length < 2) errors.push("Enter the location (at least 2 characters).");
+    if (location.length > 60) errors.push("Location is too long (60 characters at most).");
+    if (note.length > 200) errors.push("Note is too long (200 characters at most).");
+
+    showErrors($("cpError"), errors);
+
+    if (errors.length) return;
+
+    try {
+
+        const updated = await callServer("/api/bookings/" + encodeURIComponent(rec.id) + "/checkpoints", {
+            username: currentUser.username, status: status, location: location, note: note
+        });
+
+        const fresh = fromServer(updated);
+        replaceParcel(fresh);
+        freshCpTime = latestCp(fresh).time;
+
+        $("cpLocation").value = "";
+        $("cpNote").value = "";
+
+        notify("Checkpoint added",
+            fresh.id + " is now: " + status + " at " + location + ".", status === "Delivered" ? "success" : "info");
+
+        renderAll();
+
+    } catch (e) {
+        showErrors($("cpError"), [serverError(e)]);
+    }
+}
+
+// if the page was refreshed while logged in, load the bookings now
+if (currentUser) {
+    loadParcelsFromServer().then(renderAll);
+}
+
+/* =========================================================
+   CUSTOMER SIDE CONNECTED TO SPRING BOOT
+   ========================================================= */
+
+async function searchParcel() {
+
+    const id = $("parcelSearch").value.trim().toUpperCase();
+    const company = currentUser.role === "company";
+
+    $("problemResult").innerHTML = "";
+
+    if (id === "") {
+        showProblem("Enter a Parcel ID", "Type the Parcel ID, for example PC10234.", true);
+        return;
+    }
+
+    if (!/^[A-Z0-9]{5,12}$/.test(id)) {
+        showProblem("That doesn't look like a Parcel ID",
+            "Parcel IDs have 5 to 12 letters or numbers, with no spaces or symbols.", true);
+        return;
+    }
+
+    // a parcel that is already yours opens straight away
+    if (getParcel(id)) {
+        openParcel(id, { scroll: true });
+        return;
+    }
+
+    if (company) {
+        showProblem("Booking " + id + " was not found",
+            myParcels().length === 0
+                ? "You have no bookings yet. Create a booking first."
+                : "None of your bookings has this ID. Check the ID or pick one from the list.", true);
+        return;
+    }
+
+    // customer: link the parcel using the Parcel ID + last 4 digits of the booking mobile number
+    const digits = $("parcelVerify").value.trim();
+
+    if (!/^[0-9]{4}$/.test(digits)) {
+        showProblem("Enter the last 4 digits",
+            "To protect privacy, also enter the last 4 digits of the mobile number used for the booking.", true);
+        return;
+    }
+
+    if (Date.now() < linkLockedUntil) {
+        showProblem("Too many wrong attempts",
+            "Please wait " + Math.ceil((linkLockedUntil - Date.now()) / 1000) + " seconds and try again.", true);
+        return;
+    }
+
+    try {
+
+        const linked = await callServer("/api/bookings/link", {
+            username: currentUser.username, parcelCode: id, last4: digits
+        });
+
+        linkFails = 0;
+
+        const rec = fromServer(linked);
+        replaceParcel(rec);
+
+        $("parcelVerify").value = "";
+        notify("Parcel found", rec.id + " is now in your parcels.", "success");
+        openParcel(rec.id, { scroll: true });
+
+    } catch (e) {
+
+        linkFails++;
+
+        if (linkFails >= 5) {
+            linkLockedUntil = Date.now() + 30000;
+            linkFails = 0;
+        }
+
+        showProblem("No parcel matches", serverError(e), true);
+    }
+}
+
+async function requestCancellation() {
+
+    const rec = pickedParcel("refundParcel");
+
+    if (!rec) {
+        notify("Choose a parcel", "Please choose the parcel to cancel.", "warning");
+        return;
+    }
+
+    if (parcelPhase(rec) !== "active") {
+        notify("Cannot cancel", rec.id + " cannot be cancelled in its current state.", "warning");
+        return;
+    }
+
+    if (!confirm("Are you sure you want to cancel Parcel " + rec.id + "?")) return;
+
+    try {
+
+        const updated = await callServer("/api/bookings/" + encodeURIComponent(rec.id) + "/checkpoints", {
+            username: currentUser.username, status: "Cancelled", location: "Customer request",
+            note: "Cancellation requested by " + currentUser.username
+        });
+
+        const fresh = fromServer(updated);
+        replaceParcel(fresh);
+        freshCpTime = latestCp(fresh).time;
+
+        notify("Cancellation requested",
+            fresh.id + " is cancelled. The company will now process the refund.", "success", 6000);
+
+        refreshRefundView();
+        renderAll();
+
+    } catch (e) {
+        notify("Could not cancel", serverError(e), "error", 6000);
+    }
+}
+
+/* =========================================================
+   CONNECTS RESCHEDULE / ISSUES / DAMAGE / VERIFY / ECO MODE
+   ========================================================= */
+
+async function putServer(path, body) {
+
+    const response = await fetch(path, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+    });
+
+    let data = {};
+
+    try {
+        data = await response.json();
+    } catch (e) { /* no JSON in the answer */ }
+
+    if (!response.ok) {
+        throw new Error((data && data.message) || "Something went wrong. Please try again.");
+    }
+
+    return data;
+}
+
+function pushBookingUpdate(rec) {
+
+    return putServer("/api/bookings/" + encodeURIComponent(rec.id), {
+        username: currentUser.username,
+        expectedDate: rec.expectedDate,
+        slotHour: rec.slotHour,
+        slotLabel: rec.slotLabel,
+        payment: rec.payment,
+        pickupPoint: rec.pickupPoint,
+        mode: rec.mode,
+        availabilityConfirmed: rec.availabilityConfirmed,
+        rescheduleCount: rec.rescheduleCount,
+        extraJson: JSON.stringify({ activity: rec.activity, cases: rec.cases })
+    });
+}
+
+// replaces the old browser-only version: now every action that calls
+// saveParcels() also saves to MySQL through Spring Boot
+function saveParcels() {
+
+    if (!currentUser) return true;
+
+    db.parcels.forEach(function(rec) {
+        pushBookingUpdate(rec).catch(function(e) {
+            notify("Could not save to server", serverError(e), "error", 6000);
+        });
+    });
+
+    return true;
+}
+
+/* =========================================================
+   PREFS (Safe Delivery + Settings) ON THE SERVER
+   ========================================================= */
+
+function getPrefs() {
+
+    if (!currentUser) return defaultPrefs();
+
+    return Object.assign(defaultPrefs(), db.prefs[currentUser.username] || {});
+}
+
+function setPrefs(patch) {
+
+    if (!currentUser) return;
+
+    db.prefs[currentUser.username] = Object.assign(getPrefs(), patch);
+
+    callServer("/api/auth/prefs", {
+        username: currentUser.username,
+        prefsJson: JSON.stringify(db.prefs[currentUser.username])
+    }).catch(function(e) {
+        notify("Could not save preference", serverError(e), "error", 6000);
+    });
+}
+
+async function loadPrefsFromServer() {
+
+    if (!currentUser) return;
+
+    try {
+        const data = await getFromServer("/api/auth/prefs?username=" + encodeURIComponent(currentUser.username));
+        db.prefs[currentUser.username] = data.prefsJson ? JSON.parse(data.prefsJson) : {};
+    } catch (e) {
+        db.prefs[currentUser.username] = {};
+    }
+}
+
+async function startSession(username) {
+
+    writeSession(username);
+    currentUser = db.users[username];
+    currentParcelId = null;
+    authRole = currentUser.role;
+
+    await loadParcelsFromServer();
+    await loadPrefsFromServer();
+    showAppView();
+}
